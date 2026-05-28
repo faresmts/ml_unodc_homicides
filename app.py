@@ -3,127 +3,181 @@ from pathlib import Path
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+import matplotlib.pyplot as plt
+import numpy as np
+
 
 DATA_PATH = Path(__file__).parent / "data_cts_intentional_homicide.xlsx"
 
 st.set_page_config(
-    page_title="CTS Intentional Homicide - Análise",
+    page_title="Predição de Homicídios - Trabalho 01",
     page_icon="📊",
     layout="wide",
 )
 
-
-@st.cache_data(show_spinner="Carregando planilha...")
-def load_sheets(path: Path) -> dict[str, pd.DataFrame]:
-    xls = pd.ExcelFile(path, engine="openpyxl")
-    sheets: dict[str, pd.DataFrame] = {}
-    for name in xls.sheet_names:
-        # As planilhas do UNODC normalmente têm linhas de cabeçalho/metadados no topo.
-        # Detectamos a linha de header procurando a primeira linha cuja primeira célula é "Region".
-        raw = pd.read_excel(xls, sheet_name=name, header=None, engine="openpyxl")
-        header_row = 0
-        for i in range(min(len(raw), 20)):
-            first = str(raw.iloc[i, 0]).strip().lower()
-            if first in {"region", "iso3_code", "country"}:
-                header_row = i
-                break
-        df = pd.read_excel(xls, sheet_name=name, header=header_row, engine="openpyxl")
-        df = df.dropna(how="all").reset_index(drop=True)
-        sheets[name] = df
-    return sheets
+st.title("📊 Data App: Predição de Homicídios")
 
 
-def sidebar_filters(df: pd.DataFrame) -> pd.DataFrame:
-    st.sidebar.header("Filtros")
-    filtered = df.copy()
-    for col in df.columns:
-        if df[col].dtype == "object" and df[col].nunique(dropna=True) <= 60:
-            options = sorted([x for x in df[col].dropna().unique().tolist()])
-            if not options:
-                continue
-            selected = st.sidebar.multiselect(col, options)
-            if selected:
-                filtered = filtered[filtered[col].isin(selected)]
-    if "Year" in df.columns and pd.api.types.is_numeric_dtype(df["Year"]):
-        y_min, y_max = int(df["Year"].min()), int(df["Year"].max())
-        if y_min < y_max:
-            year_range = st.sidebar.slider("Year", y_min, y_max, (y_min, y_max))
-            filtered = filtered[filtered["Year"].between(*year_range)]
-    return filtered
+@st.cache_data
+def load_complete_data():
+    data_frame = pd.read_excel(
+        DATA_PATH,
+        sheet_name="data_cts_intentional_homicide",
+        engine="openpyxl",
+        header=2,
+    )
+    return data_frame
 
 
-def main() -> None:
-    st.title("📊 CTS Intentional Homicide — Exploração de Dados")
-    st.caption("Dados: UNODC — Crime and Criminal Justice Statistics")
+df_homicide = load_complete_data()
 
-    if not DATA_PATH.exists():
-        st.error(f"Arquivo não encontrado: {DATA_PATH}")
-        return
+st.dataframe(df_homicide, use_container_width=True)
 
-    sheets = load_sheets(DATA_PATH)
-    sheet_name = st.sidebar.selectbox("Planilha", list(sheets.keys()))
-    df = sheets[sheet_name]
 
-    filtered = sidebar_filters(df)
+st.sidebar.header("⚙️ Configurações da Regressão")
 
-    tab_overview, tab_table, tab_chart = st.tabs(["Visão geral", "Tabela", "Gráficos"])
+analysis_type = st.sidebar.radio(
+    "Selecione o escopo da predição:",
+    options=["Por País (Valor Absoluto)", "Taxa Global (Por 100 mil hab.)"],
+)
 
-    with tab_overview:
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Linhas", f"{len(filtered):,}")
-        c2.metric("Colunas", f"{filtered.shape[1]:,}")
-        c3.metric("Planilha", sheet_name)
-        st.subheader("Tipos de dados")
-        st.dataframe(
-            pd.DataFrame({"coluna": filtered.columns, "tipo": filtered.dtypes.astype(str).values}),
-            use_container_width=True,
-            hide_index=True,
+if analysis_type == "Por País (Valor Absoluto)":
+    df_countries = df_homicide[df_homicide["Unit of measurement"] == "Counts"]
+    country_list = sorted(df_countries["Country"].unique())
+
+    default_index = (
+        country_list.index("Brazil") if "Brazil" in country_list else 0
+    )
+    selected_country = st.sidebar.selectbox(
+        "Selecione o País:", country_list, index=default_index
+    )
+
+    df_filtered = df_homicide[
+        (df_homicide["Country"] == selected_country)
+        & (df_homicide["Indicator"] == "Victims of intentional homicide")
+        & (df_homicide["Unit of measurement"] == "Counts")
+        & (df_homicide["Dimension"] == "Total")
+        & (df_homicide["Sex"] == "Total")
+        & (df_homicide["Age"] == "Total")
+    ].sort_values("Year")
+
+    unit_label = "Contagem Absoluta"
+    chart_title = f"Tendência e Predição de Homicídios: {selected_country} (Absoluto)"
+else: 
+    df_filtered = df_homicide[
+        (df_homicide["Indicator"] == "Victims of intentional homicide")
+        & (df_homicide["Unit of measurement"] == "Rate per 100,000 population")
+        & (df_homicide["Dimension"] == "Total")
+        & (df_homicide["Sex"] == "Total")
+        & (df_homicide["Age"] == "Total")
+    ].sort_values("Year")
+
+    df_filtered = df_filtered.groupby("Year")["VALUE"].mean().reset_index()
+
+    unit_label = "Taxa por 100k hab."
+    chart_title = "Tendência e Predição da Taxa Média Global de Homicídios"
+
+
+polynomial_order = st.sidebar.slider(
+    "Ordem do Polinômio (P)", min_value=1, max_value=3, value=1
+)
+
+# Método Ordinary Least Squares (OLS)
+
+if not df_filtered.empty and len(df_filtered) > polynomial_order:
+    
+    years_hist = df_filtered["Year"].values
+    y_hist = df_filtered["VALUE"].values.reshape(-1, 1)
+
+    X_matrix = np.ones((len(years_hist), 1))
+    for i in range(1, polynomial_order + 1):
+        X_matrix = np.hstack((X_matrix, (years_hist**i).reshape(-1, 1)))
+
+    weights = np.linalg.inv(X_matrix.T @ X_matrix) @ X_matrix.T @ y_hist
+
+    years_pred = np.array([2023, 2024, 2025, 2026])
+    X_pred = np.ones((len(years_pred), 1))
+    for i in range(1, polynomial_order + 1):
+        X_pred = np.hstack((X_pred, (years_pred**i).reshape(-1, 1)))
+    
+    y_pred = X_pred @ weights
+
+
+    column_left, column_right = st.columns([1, 2])
+
+    with column_left:
+        st.subheader("🔮 Valores Preditos")
+        df_results = pd.DataFrame(
+            {
+                "Ano": years_pred,
+                f"Predição ({unit_label})": (
+                    y_pred.flatten().astype(int)
+                    if "Absoluto" in analysis_type
+                    else np.round(y_pred.flatten(), 2)
+                ),
+            }
         )
-        st.subheader("Estatísticas (numéricas)")
-        num = filtered.select_dtypes(include="number")
-        if not num.empty:
-            st.dataframe(num.describe().T, use_container_width=True)
-        else:
-            st.info("Nenhuma coluna numérica.")
+        st.dataframe(df_results, use_container_width=True)
 
-    with tab_table:
-        st.dataframe(filtered, use_container_width=True, height=600)
-        st.download_button(
-            "Baixar CSV filtrado",
-            filtered.to_csv(index=False).encode("utf-8"),
-            file_name=f"{sheet_name}_filtrado.csv",
-            mime="text/csv",
+        last_year_real = years_hist[-1]
+        last_value_real = y_hist[-1][0]
+        st.metric(
+            label=f"Último Registro Real ({last_year_real})",
+            value=(
+                f"{int(last_value_real):,}"
+                if "Absoluto" in analysis_type
+                else f"{last_value_real:.2f}"
+            ),
+        )
+    
+    with column_right:
+        st.subheader("📈 Visualização do Modelo")
+
+        fig, ax = plt.subplots(figsize=(10, 5))
+
+        # Plot dos dados históricos reais filtrados
+        ax.scatter(
+            years_hist,
+            y_hist,
+            color="#1f77b4",
+            label="Registros Históricos Reais",
+            zorder=3,
         )
 
-    with tab_chart:
-        st.subheader("Gráfico rápido")
-        cols = filtered.columns.tolist()
-        if not cols:
-            st.info("Sem colunas para plotar.")
-            return
-        chart_type = st.selectbox("Tipo", ["line", "bar", "scatter", "box", "histogram"])
-        x = st.selectbox("Eixo X", cols, index=cols.index("Year") if "Year" in cols else 0)
-        num_cols = filtered.select_dtypes(include="number").columns.tolist()
-        y = st.selectbox("Eixo Y", num_cols) if num_cols else None
-        color = st.selectbox("Cor (opcional)", [None] + cols)
-        try:
-            if chart_type == "histogram":
-                fig = px.histogram(filtered, x=x, color=color)
-            elif y is None:
-                st.info("Selecione uma coluna numérica para Y.")
-                return
-            elif chart_type == "line":
-                fig = px.line(filtered.sort_values(x), x=x, y=y, color=color)
-            elif chart_type == "bar":
-                fig = px.bar(filtered, x=x, y=y, color=color)
-            elif chart_type == "scatter":
-                fig = px.scatter(filtered, x=x, y=y, color=color)
-            else:
-                fig = px.box(filtered, x=x, y=y, color=color)
-            st.plotly_chart(fig, use_container_width=True)
-        except Exception as exc:  # noqa: BLE001
-            st.error(f"Erro ao gerar gráfico: {exc}")
+        # Construção da linha contínua do modelo matemático para o gráfico ficar fluido
+        years_line = np.linspace(years_hist.min(), 2026, 100)
+        X_line = np.ones((len(years_line), 1))
+        for i in range(1, polynomial_order + 1):
+            X_line = np.hstack((X_line, (years_line**i).reshape(-1, 1)))
+        y_line = X_line @ weights
 
+        ax.plot(
+            years_line,
+            y_line,
+            color="#d62728",
+            linestyle="--",
+            label=f"Ajuste Polinomial (P={polynomial_order})",
+        )
 
-if __name__ == "__main__":
-    main()
+        # Destaque para as projeções futuras obrigatórias (2023-2026)
+        ax.scatter(
+            years_pred,
+            y_pred,
+            color="#2ca02c",
+            marker="X",
+            s=100,
+            label="Projeções Computadas (2023-2026)",
+            zorder=4,
+        )
+
+        ax.set_title(chart_title)
+        ax.set_xlabel("Ano")
+        ax.set_ylabel(unit_label)
+        ax.legend()
+        ax.grid(True, linestyle=":", alpha=0.6)
+
+        st.pyplot(fig)
+else:
+    st.error(
+        "⚠️ Dados insuficientes para aplicar o modelo de regressão com este polinômio para a seleção atual."
+    )
