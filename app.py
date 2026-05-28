@@ -19,7 +19,7 @@ st.set_page_config(
     layout="wide",
 )
 
-st.title("📊 Data App: Predição de Homicídios")
+st.title("Data App: Predição de Homicídios")
 
 
 @st.cache_data
@@ -109,19 +109,45 @@ if not df_filtered.empty and len(df_filtered) > polynomial_order:
 
     column_left, column_right = st.columns([1, 2])
 
+# Plotagem dos resultados
     with column_left:
-        st.subheader("🔮 Valores Preditos")
+        st.subheader("Valores Preditos")
+
+        is_absolute = "Absoluto" in analysis_type
+
+        first_pred_year = int(years_pred.min())
+        years_table = np.concatenate(
+            [np.arange(first_pred_year - 3, first_pred_year), years_pred]
+        )
+
+        pred_lookup = {
+            int(year): (int(val) if is_absolute else round(float(val), 2))
+            for year, val in zip(years_pred, y_pred.flatten())
+        }
+        pred_values = [pred_lookup.get(int(year), np.nan) for year in years_table]
+
+        real_lookup = df_filtered.set_index("Year")["VALUE"]
+        real_values = []
+        for year in years_table:
+            if year in real_lookup.index:
+                val = real_lookup.loc[year]
+                real_values.append(int(val) if is_absolute else round(float(val), 2))
+            else:
+                real_values.append(np.nan)
+
         df_results = pd.DataFrame(
             {
-                "Ano": years_pred,
-                f"Predição ({unit_label})": (
-                    y_pred.flatten().astype(int)
-                    if "Absoluto" in analysis_type
-                    else np.round(y_pred.flatten(), 2)
-                ),
+                "Ano": years_table,
+                f"Predição ({unit_label})": pred_values,
+                f"Valor Real ({unit_label})": real_values,
             }
         )
-        st.dataframe(df_results, use_container_width=True)
+        st.dataframe(
+            df_results,
+            use_container_width=True,
+            hide_index=True,
+            column_config={"Ano": st.column_config.NumberColumn("Ano", format="%d")},
+        )
 
         last_year_real = years_hist[-1]
         last_value_real = y_hist[-1][0]
@@ -248,7 +274,7 @@ if not df_filtered.empty and len(df_filtered) > polynomial_order:
         )
     
     with column_right:
-        st.subheader("📈 Visualização do Modelo")
+        st.subheader("Visualização do Modelo")
 
         fig, ax = plt.subplots(figsize=(10, 5))
 
